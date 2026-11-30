@@ -16,6 +16,7 @@ import {
   obbIntersectsWall,
   sampleWallPolyline,
 } from './geometryKernel';
+import { resolveAssetColliderPose } from './meshColliders';
 
 export interface AssetSnapGuide {
   from: Vec2;
@@ -49,6 +50,8 @@ export interface AssetHarmonyResult {
   snappedPartnerId: string | null;
   guides: AssetSnapGuide[];
   conflicts: AssetConflictSummary;
+  colliderAdjusted?: boolean;
+  colliderMessage?: string | null;
 }
 
 export interface AssetCandidate {
@@ -363,10 +366,12 @@ export interface SolvePlacementOptions {
   wallSnapRadiusM?: number;
   assetSnapRadiusM?: number;
   companionSnapRadiusM?: number;
+  /** When true (default), auto-slides overlapping assets out of walls, columns, and furniture. Set false when holding Alt. */
+  enforceColliders?: boolean;
 }
 
 /**
- * Unified Asset Harmony & Smart Snapping Engine (shared by 2D Canvas and 3D Viewport).
+ * Unified Asset Harmony, Smart Snapping & Mesh Collider Engine (shared by 2D Canvas and 3D Viewport).
  * Priority order:
  *   1. Semantic Companion Groupings (Tea Table <-> Sofa, TV <-> Sofa, Fridge <-> Kitchen,
  *      Ceiling Fan <-> Bed/Dining/Room Center, Car <-> Car, Bath fixtures)
@@ -374,7 +379,7 @@ export interface SolvePlacementOptions {
  *   3. Straight & Curved Wall-Flush Snap (auto-orients front face into room)
  *   4. Universal Edge-to-Edge Magnetic Asset Snapping & Axis Alignment Rails
  *   5. Grid Quantization Fallback
- * Always runs non-blocking overlap & door-swing conflict analysis at the final pose.
+ *   6. SAT OBB Mesh Collider Auto-Slide (unless Alt bypasses with `enforceColliders: false`)
  */
 export function solveAssetPlacement(
   candidate: AssetCandidate,
@@ -386,27 +391,63 @@ export function solveAssetPlacement(
   const wallRadius = options.wallSnapRadiusM ?? 0.52;
   const assetRadius = options.assetSnapRadiusM ?? 0.28;
   const companionRadius = options.companionSnapRadiusM ?? 0.72;
+  const enforceColliders = options.enforceColliders !== false;
 
-  if (!options.snapEnabled) {
-    const x = Number(candidate.x.toFixed(4));
-    const z = Number(candidate.z.toFixed(4));
+  const finalizePose = (
+    px: number,
+    pz: number,
+    rot: number,
+    meta: {
+      snapped: boolean;
+      snapKind: AssetHarmonyResult['snapKind'];
+      snapLabel: string | null;
+      snappedWallId: string | null;
+      snappedPartnerId: string | null;
+      guides: AssetSnapGuide[];
+    }
+  ): AssetHarmonyResult => {
+    const resolved = resolveAssetColliderPose(
+      { ...candidate, x: px, z: pz, rotation: rot },
+      story,
+      {
+        excludeAssetId: options.excludeAssetId,
+        bypass: !enforceColliders,
+      }
+    );
+    const fx = Number(resolved.x.toFixed(4));
+    const fz = Number(resolved.z.toFixed(4));
     const conflicts = evaluateAssetConflicts(
-      { ...candidate, x, z },
+      { ...candidate, x: fx, z: fz, rotation: rot },
       story,
       options.excludeAssetId
     );
+    const colliderMessage =
+      resolved.slid && resolved.pushedBy ? `Cleared ${resolved.pushedBy}` : null;
     return {
-      x,
-      z,
-      rotation: candidate.rotation,
+      x: fx,
+      z: fz,
+      rotation: rot,
+      snapped: meta.snapped,
+      snapKind: meta.snapKind,
+      snapLabel: meta.snapLabel,
+      snappedWallId: meta.snappedWallId,
+      snappedPartnerId: meta.snappedPartnerId,
+      guides: meta.guides,
+      conflicts,
+      colliderAdjusted: resolved.slid,
+      colliderMessage,
+    };
+  };
+
+  if (!options.snapEnabled) {
+    return finalizePose(candidate.x, candidate.z, candidate.rotation, {
       snapped: false,
       snapKind: 'none',
       snapLabel: null,
       snappedWallId: null,
       snappedPartnerId: null,
       guides: [],
-      conflicts,
-    };
+    });
   }
 
   const rawX = candidate.x;
@@ -615,25 +656,14 @@ export function solveAssetPlacement(
   }
 
   if (bestCompanion) {
-    const fx = Number(bestCompanion.x.toFixed(4));
-    const fz = Number(bestCompanion.z.toFixed(4));
-    const conflicts = evaluateAssetConflicts(
-      { ...candidate, x: fx, z: fz, rotation: bestCompanion.rotation },
-      story,
-      options.excludeAssetId
-    );
-    return {
-      x: fx,
-      z: fz,
-      rotation: bestCompanion.rotation,
+    return finalizePose(bestCompanion.x, bestCompanion.z, bestCompanion.rotation, {
       snapped: true,
       snapKind: bestCompanion.kind,
       snapLabel: bestCompanion.label,
       snappedWallId: null,
       snappedPartnerId: bestCompanion.partnerId,
       guides: bestCompanion.guides,
-      conflicts,
-    };
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -761,25 +791,14 @@ export function solveAssetPlacement(
     }
 
     if (bestCorner) {
-      const fx = Number(bestCorner.x.toFixed(4));
-      const fz = Number(bestCorner.z.toFixed(4));
-      const conflicts = evaluateAssetConflicts(
-        { ...candidate, x: fx, z: fz, rotation: bestCorner.rotation },
-        story,
-        options.excludeAssetId
-      );
-      return {
-        x: fx,
-        z: fz,
-        rotation: bestCorner.rotation,
+      return finalizePose(bestCorner.x, bestCorner.z, bestCorner.rotation, {
         snapped: true,
         snapKind: 'corner',
         snapLabel: 'Corner lock',
         snappedWallId: bestCorner.wallId,
         snappedPartnerId: null,
         guides: bestCorner.guides,
-        conflicts,
-      };
+      });
     }
   }
 
@@ -868,25 +887,14 @@ export function solveAssetPlacement(
       }
     }
 
-    const fx = Number(finalX.toFixed(4));
-    const fz = Number(finalZ.toFixed(4));
-    const conflicts = evaluateAssetConflicts(
-      { ...candidate, x: fx, z: fz, rotation: bestWall.rotation },
-      story,
-      options.excludeAssetId
-    );
-    return {
-      x: fx,
-      z: fz,
-      rotation: bestWall.rotation,
+    return finalizePose(finalX, finalZ, bestWall.rotation, {
       snapped: true,
       snapKind: 'wall',
       snapLabel,
       snappedWallId: bestWall.wallId,
       snappedPartnerId: partnerId,
       guides,
-      conflicts,
-    };
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -992,25 +1000,14 @@ export function solveAssetPlacement(
   }
 
   if (bestEdgeSnap) {
-    const fx = Number(bestEdgeSnap.x.toFixed(4));
-    const fz = Number(bestEdgeSnap.z.toFixed(4));
-    const conflicts = evaluateAssetConflicts(
-      { ...candidate, x: fx, z: fz, rotation: bestEdgeSnap.rotation },
-      story,
-      options.excludeAssetId
-    );
-    return {
-      x: fx,
-      z: fz,
-      rotation: bestEdgeSnap.rotation,
+    return finalizePose(bestEdgeSnap.x, bestEdgeSnap.z, bestEdgeSnap.rotation, {
       snapped: true,
       snapKind: 'asset-edge',
       snapLabel: bestEdgeSnap.label,
       snappedWallId: null,
       snappedPartnerId: bestEdgeSnap.partnerId,
       guides: bestEdgeSnap.guides,
-      conflicts,
-    };
+    });
   }
 
   // World-axis centerline & edge alignment rails with nearby assets (Figma-like smart alignment)
@@ -1098,24 +1095,14 @@ export function solveAssetPlacement(
   if (alignX) guides.push({ ...alignX.guide, to: { x: alignX.guide.to.x, z: finalZ } });
   if (alignZ) guides.push({ ...alignZ.guide, to: { x: finalX, z: alignZ.guide.to.z } });
 
-  const conflicts = evaluateAssetConflicts(
-    { ...candidate, x: finalX, z: finalZ, rotation: baseRot },
-    story,
-    options.excludeAssetId
-  );
-
-  return {
-    x: finalX,
-    z: finalZ,
-    rotation: baseRot,
+  return finalizePose(finalX, finalZ, baseRot, {
     snapped: Boolean(alignX || alignZ),
     snapKind: alignX || alignZ ? 'asset-edge' : 'grid',
     snapLabel: alignX && alignZ ? 'Aligned X+Y' : alignX || alignZ ? 'Aligned' : null,
     snappedWallId: null,
     snappedPartnerId: alignX?.partnerId ?? alignZ?.partnerId ?? null,
     guides,
-    conflicts,
-  };
+  });
 }
 
 /**
@@ -1190,13 +1177,17 @@ export function computeCompanionSpawn(
   let best = candidates[0];
   let bestCount = Infinity;
   for (const c of candidates) {
-    const conf = evaluateAssetConflicts(
+    const resolved = resolveAssetColliderPose(
       { assetId: compDef.id, x: c.x, z: c.z, width: w, depth: d, height: h, rotation: c.rotation, elevationY: elev },
+      story
+    );
+    const conf = evaluateAssetConflicts(
+      { assetId: compDef.id, x: resolved.x, z: resolved.z, width: w, depth: d, height: h, rotation: c.rotation, elevationY: elev },
       story
     );
     if (conf.conflicts.length < bestCount) {
       bestCount = conf.conflicts.length;
-      best = c;
+      best = { x: resolved.x, z: resolved.z, rotation: c.rotation };
       if (bestCount === 0) break;
     }
   }

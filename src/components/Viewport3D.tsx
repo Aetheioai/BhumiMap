@@ -2,16 +2,37 @@ import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, use
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { BuildingProject, LightingPreset, PhysicsReport, SelectionTarget } from '../types/building';
+import {
+  ChevronDown,
+  ChevronUp,
+  Layers,
+  Maximize2,
+  MoveHorizontal,
+  SlidersHorizontal,
+} from 'lucide-react';
+import {
+  BuildingProject,
+  EnvironmentPreset,
+  FloorInspectMode,
+  LightingPreset,
+  PhysicsReport,
+  SelectionTarget,
+} from '../types/building';
 import { getAssetDefinition } from '../engine/assets';
 import { solveAssetPlacement } from '../engine/assetHarmony';
+import { resolvePillarColliderPose } from '../engine/meshColliders';
+import {
+  applyEnvironmentAtmosphere,
+  buildEnvironmentScene,
+  BuiltEnvironmentScene,
+  disposeEnvironmentScene,
+} from '../engine/environment3D';
 import {
   buildBuildingScene,
   BuiltBuildingScene,
   disposeBuiltScene,
   selectionKey,
 } from '../engine/threeBuilder';
-import { getSkyBackdropTexture } from '../engine/textures3D';
 
 export type CameraPreset = 'exterior' | 'street' | 'isometric' | 'front' | 'top' | 'corner';
 
@@ -25,7 +46,8 @@ interface Viewport3DProps {
   physics: PhysicsReport;
   viewMode: '2.5d' | '3d';
   lightingPreset: LightingPreset;
-  showSiteContext: boolean;
+  environmentPreset: EnvironmentPreset;
+  floorInspectMode: FloorInspectMode;
   activeStoryIndex: number;
   showAllStories: boolean;
   showCeilingRoof: boolean;
@@ -39,6 +61,11 @@ interface Viewport3DProps {
   selection: SelectionTarget | null;
   compact?: boolean;
   onSelect: (target: SelectionTarget | null) => void;
+  onSelectStory?: (index: number) => void;
+  onChangeFloorInspectMode?: (mode: FloorInspectMode) => void;
+  onChangeExplodeGap?: (gap: number) => void;
+  onChangeCutawayRatio?: (ratio: number) => void;
+  onChangeEnvironmentPreset?: (preset: EnvironmentPreset) => void;
   onToggleOpening?: (storyIndex: number, wallId: string, openingId: string) => void;
   onMoveAsset?: (
     storyIndex: number,
@@ -53,8 +80,20 @@ interface Viewport3DProps {
 const _targetPos = new THREE.Vector3();
 const _targetLook = new THREE.Vector3();
 const _selEmissive = new THREE.Color(0x1d4ed8);
-const _zeroEmissive = new THREE.Color(0x000000);
 const DRAG_DEADZONE_PX = 6;
+
+const ENV_OPTIONS: { id: EnvironmentPreset; label: string }[] = [
+  { id: 'road-front', label: 'Road' },
+  { id: 'roads-all', label: '4 Roads' },
+  { id: 'urban-neighbors', label: 'Neighbors' },
+  { id: 'white-studio', label: 'White' },
+];
+
+const INSPECT_OPTIONS: { id: FloorInspectMode; label: string }[] = [
+  { id: 'stack', label: 'Stack' },
+  { id: 'solo', label: 'Solo' },
+  { id: 'slide', label: 'Slide out' },
+];
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -71,21 +110,30 @@ function detectSoftwareWebGL(): boolean {
   }
 }
 
-/** Apply or clear blue emissive selection tint in-place without rebuilding the Three.js scene */
-function setObjectHighlight(obj: THREE.Object3D | null | undefined, highlighted: boolean): void {
-  if (!obj) return;
-  obj.traverse((child) => {
-    const mesh = child as THREE.Mesh;
-    if (!mesh.material) return;
-    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    for (const m of mats) {
-      const std = m as THREE.MeshStandardMaterial;
-      if (std.emissive) {
-        std.emissive.copy(highlighted ? _selEmissive : _zeroEmissive);
-        std.emissiveIntensity = highlighted ? 0.22 : 0;
-      }
-    }
-  });
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
+/**
+ * Compute deterministic outward slide vector for Floor Slide-Out mode
+ * so the active floor pulls cleanly into open visual space beside the building.
+ */
+function computeSlideOffset(
+  project: BuildingProject,
+  buildingBounds: { minX: number; maxX: number; minZ: number; maxZ: number }
+): { x: number; z: number } {
+  const bw = Math.max(5, buildingBounds.maxX - buildingBounds.minX);
+  const bd = Math.max(5, buildingBounds.maxZ - buildingBounds.minZ);
+  const roadSide = project.plot?.roadSide ?? 'south';
+  // Slide toward the road-facing front side (always clear even in urban-neighbors mode!)
+  if (roadSide === 'south') return { x: 0, z: bd + 2.6 };
+  if (roadSide === 'north') return { x: 0, z: -(bd + 2.6) };
+  if (roadSide === 'east') return { x: bw + 2.6, z: 0 };
+  return { x: -(bw + 2.6), z: 0 };
 }
 
 export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function Viewport3D(
@@ -94,7 +142,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     physics,
     viewMode,
     lightingPreset,
-    showSiteContext,
+    environmentPreset,
+    floorInspectMode,
     activeStoryIndex,
     showAllStories,
     showCeilingRoof,
@@ -108,6 +157,11 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     selection,
     compact = false,
     onSelect,
+    onSelectStory,
+    onChangeFloorInspectMode,
+    onChangeExplodeGap,
+    onChangeCutawayRatio,
+    onChangeEnvironmentPreset,
     onToggleOpening,
     onMoveAsset,
     onMovePillar,
@@ -116,6 +170,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 ) {
   const mountRef = useRef<HTMLDivElement>(null);
   const [contextLost, setContextLost] = useState(false);
+  const [dockExpanded, setDockExpanded] = useState(!compact);
+  const [slidersOpen, setSlidersOpen] = useState(false);
+
+  useEffect(() => {
+    setDockExpanded(!compact);
+  }, [compact]);
   const [dragHud, setDragHud] = useState<{
     text: string;
     tone: 'blue' | 'emerald' | 'amber' | 'red';
@@ -137,12 +197,23 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
   explodeGapRef.current = explodeGap;
   const cutawayRatioRef = useRef(cutawayRatio);
   cutawayRatioRef.current = cutawayRatio;
+  const activeStoryIndexRef = useRef(activeStoryIndex);
+  activeStoryIndexRef.current = activeStoryIndex;
+  const floorInspectModeRef = useRef(floorInspectMode);
+  floorInspectModeRef.current = floorInspectMode;
+  const showAllStoriesRef = useRef(showAllStories);
+  showAllStoriesRef.current = showAllStories;
+  const showCeilingRoofRef = useRef(showCeilingRoof);
+  showCeilingRoofRef.current = showCeilingRoof;
   const viewModeRef = useRef(viewMode);
   viewModeRef.current = viewMode;
   const snapEnabledRef = useRef(snapEnabled);
   snapEnabledRef.current = snapEnabled;
 
+  // Shared-material-safe selection highlight state
   const highlightedObjRef = useRef<THREE.Object3D | null>(null);
+  const originalMatsRef = useRef<Map<THREE.Mesh, THREE.Material | THREE.Material[]>>(new Map());
+  const tempClonedMatsRef = useRef<THREE.Material[]>([]);
   const selectionBoxHelperRef = useRef<THREE.Box3Helper | null>(null);
 
   const engineRef = useRef<{
@@ -158,37 +229,94 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     activeCamera: THREE.PerspectiveCamera | THREE.OrthographicCamera;
     controls: OrbitControls;
     building: BuiltBuildingScene | null;
+    environment: BuiltEnvironmentScene | null;
     isSoftwareGl: boolean;
     requestRender: () => void;
     setCameraGoal: (pos: THREE.Vector3, look: THREE.Vector3, orthoZoom?: number) => void;
     frustumSize: number;
   } | null>(null);
 
+  // Keyboard shortcut `H` toggles the collapsible inspection dock cleanly
+  useEffect(() => {
+    if (compact) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'h' || e.key === 'H') {
+        setDockExpanded((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [compact]);
+
+  /** Restore original shared materials on previously selected object and dispose temporary highlight clones */
+  const clearSelectionHighlight = () => {
+    for (const [mesh, origMat] of originalMatsRef.current.entries()) {
+      mesh.material = origMat;
+    }
+    originalMatsRef.current.clear();
+    for (const m of tempClonedMatsRef.current) {
+      m.dispose();
+    }
+    tempClonedMatsRef.current = [];
+    highlightedObjRef.current = null;
+  };
+
+  /** Apply isolated blue emissive tint to a single selected object without mutating shared pooled materials */
+  const applySelectionHighlight = (obj: THREE.Object3D) => {
+    clearSelectionHighlight();
+    highlightedObjRef.current = obj;
+    obj.traverse((child) => {
+      const mesh = child as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.material) return;
+      originalMatsRef.current.set(mesh, mesh.material);
+      if (Array.isArray(mesh.material)) {
+        const clonedArr = mesh.material.map((m) => {
+          const c = m.clone();
+          const std = c as THREE.MeshStandardMaterial;
+          if (std.emissive) {
+            std.emissive.copy(_selEmissive);
+            std.emissiveIntensity = 0.22;
+          }
+          tempClonedMatsRef.current.push(c);
+          return c;
+        });
+        mesh.material = clonedArr;
+      } else {
+        const c = mesh.material.clone();
+        const std = c as THREE.MeshStandardMaterial;
+        if (std.emissive) {
+          std.emissive.copy(_selEmissive);
+          std.emissiveIntensity = 0.22;
+        }
+        tempClonedMatsRef.current.push(c);
+        mesh.material = c;
+      }
+    });
+  };
+
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
     const isSoftwareGl = detectSoftwareWebGL();
-    const isLowPowerDevice =
-      typeof navigator !== 'undefined' &&
-      ((navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4) ||
-        ((navigator as { deviceMemory?: number }).deviceMemory !== undefined &&
-          ((navigator as { deviceMemory?: number }).deviceMemory ?? 8) <= 4));
     const width = Math.max(100, container.clientWidth);
     const height = Math.max(100, container.clientHeight);
     const aspect = width / height;
 
+    // Always ultra-fast lightweight rendering profile on every device
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl,
       powerPreference: 'high-performance',
       preserveDrawingBuffer: false,
     });
     renderer.setSize(width, height);
-    const maxDpr = isSoftwareGl ? 1 : isLowPowerDevice ? 1.5 : 1.75;
+    const maxDpr = isSoftwareGl ? 1 : 1.35;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.06;
+    renderer.toneMappingExposure = 1.05;
     renderer.localClippingEnabled = true;
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -199,63 +327,63 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     container.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-    scene.background = getSkyBackdropTexture('daylight');
-    scene.fog = new THREE.Fog(0xdbe8f5, 62, 165);
 
     const pmrem = new THREE.PMREMGenerator(renderer);
     const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     scene.environment = envTex;
     pmrem.dispose();
 
-    const hemi = new THREE.HemisphereLight(0xf0f8ff, 0x94a3b8, 0.9);
+    const hemi = new THREE.HemisphereLight(0xf0f8ff, 0x94a3b8, 0.92);
     hemi.position.set(0, 42, 0);
     scene.add(hemi);
 
     const keyLight = new THREE.DirectionalLight(0xfffaf0, 1.68);
     keyLight.position.set(24, 36, 24);
     keyLight.castShadow = !isSoftwareGl;
-    const shadowSize = compact || isLowPowerDevice ? 1024 : 1536;
-    keyLight.shadow.mapSize.width = shadowSize;
-    keyLight.shadow.mapSize.height = shadowSize;
+    // Fast 1024x1024 shadow map with tight dynamic building bounds
+    keyLight.shadow.mapSize.width = 1024;
+    keyLight.shadow.mapSize.height = 1024;
     keyLight.shadow.camera.near = 2;
-    keyLight.shadow.camera.far = 120;
-    keyLight.shadow.camera.left = -30;
-    keyLight.shadow.camera.right = 30;
-    keyLight.shadow.camera.top = 30;
-    keyLight.shadow.camera.bottom = -30;
+    keyLight.shadow.camera.far = 125;
+    keyLight.shadow.camera.left = -26;
+    keyLight.shadow.camera.right = 26;
+    keyLight.shadow.camera.top = 26;
+    keyLight.shadow.camera.bottom = -26;
     keyLight.shadow.bias = -0.0005;
-    keyLight.shadow.normalBias = 0.02;
+    keyLight.shadow.normalBias = 0.022;
     scene.add(keyLight);
+    scene.add(keyLight.target);
 
-    const rimLight = new THREE.DirectionalLight(0xcfe4ff, 0.5);
+    const rimLight = new THREE.DirectionalLight(0xcfe4ff, 0.52);
     rimLight.position.set(-22, 18, -20);
     scene.add(rimLight);
 
-    const groundGeo = new THREE.PlaneGeometry(260, 260);
+    // Lightweight fallback ground + architectural grid (used in White Studio mode)
+    const groundGeo = new THREE.PlaneGeometry(240, 240);
     const groundMat = new THREE.MeshStandardMaterial({
-      color: 0xe3eaef,
-      roughness: 0.95,
+      color: 0xf8fafc,
+      roughness: 0.96,
       metalness: 0.0,
     });
     const ground = new THREE.Mesh(groundGeo, groundMat);
     ground.rotation.x = -Math.PI / 2;
-    ground.position.y = -0.64;
+    ground.position.y = -0.46;
     ground.receiveShadow = true;
     scene.add(ground);
 
-    const gridHelper = new THREE.GridHelper(96, 96, 0x94a3b8, 0xcbd5e1);
-    gridHelper.position.set(6, -0.62, 6);
+    const gridHelper = new THREE.GridHelper(80, 80, 0xcbd5e1, 0xe2e8f0);
+    gridHelper.position.set(6, -0.45, 6);
     const gridMats = Array.isArray(gridHelper.material) ? gridHelper.material : [gridHelper.material];
     gridMats.forEach((m) => {
       m.transparent = true;
-      m.opacity = 0.36;
+      m.opacity = 0.45;
       m.polygonOffset = true;
       m.polygonOffsetFactor = -1;
       m.polygonOffsetUnits = -1;
     });
     scene.add(gridHelper);
 
-    const perspCamera = new THREE.PerspectiveCamera(42, aspect, 0.1, 280);
+    const perspCamera = new THREE.PerspectiveCamera(42, aspect, 0.15, 320);
     perspCamera.position.set(18, 14, 19);
 
     const frustumSize = 22;
@@ -264,8 +392,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       (frustumSize * aspect) / 2,
       frustumSize / 2,
       -frustumSize / 2,
-      -90,
-      280
+      -140,
+      360
     );
     orthoCamera.position.set(24, 20, 24);
     orthoCamera.zoom = 1.0;
@@ -274,12 +402,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     const initialCamera = viewModeRef.current === '2.5d' ? orthoCamera : perspCamera;
     const controls = new OrbitControls(initialCamera, renderer.domElement);
     controls.target.set(5, 2.5, 5);
-    controls.enableDamping = !isSoftwareGl;
-    controls.dampingFactor = 0.08;
+    controls.enableDamping = !isSoftwareGl && !prefersReducedMotion();
+    controls.dampingFactor = 0.085;
     controls.screenSpacePanning = true;
     controls.maxPolarAngle = Math.PI / 2 - 0.015;
     controls.minDistance = 2.5;
-    controls.maxDistance = 110;
+    controls.maxDistance = 120;
     controls.update();
 
     let goalPos: THREE.Vector3 | null = null;
@@ -290,6 +418,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     let renderBusy = false;
     let renderDirty = false;
     let disposed = false;
+    let wasStoryMoving = false;
 
     const afterDraw = (cb: () => void) => {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -328,48 +457,116 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
         const eng = engineRef.current;
         let stillAnimating = false;
+        let storyMovedThisFrame = false;
 
         if (eng) {
           if (eng.building) {
-            const gap = explodeGapRef.current;
-            let topStoryActualY = 0;
+            const mode = floorInspectModeRef.current;
+            const activeIdx = activeStoryIndexRef.current;
+            const showAll = showAllStoriesRef.current;
+            const gap = mode === 'solo' ? 0 : explodeGapRef.current;
+            const ratio = cutawayRatioRef.current;
+            const instant = isSoftwareGl || prefersReducedMotion();
+            const slideVec = computeSlideOffset(projectRef.current, eng.building.buildingBounds);
+
+            // Plinth & solo footprint guide visibility (zero rebuild!)
+            if (eng.building.plinthGroup) {
+              eng.building.plinthGroup.visible = mode !== 'solo' || activeIdx === 0;
+            }
+            if (eng.building.footprintGuide) {
+              eng.building.footprintGuide.visible = mode === 'solo' && activeIdx > 0;
+            }
+
+            // Determine which story receives the active cutaway clip plane
+            const visibleMaxIdx =
+              mode === 'solo'
+                ? activeIdx
+                : showAll
+                ? eng.building.storyGroups[eng.building.storyGroups.length - 1]?.index ?? 0
+                : activeIdx;
+            const cutTargetIdx =
+              mode === 'solo' || mode === 'slide' ? activeIdx : visibleMaxIdx;
+
             for (const sg of eng.building.storyGroups) {
+              const shouldBeVisible =
+                mode === 'solo'
+                  ? sg.index === activeIdx
+                  : showAll || sg.index <= activeIdx;
+              sg.group.visible = shouldBeVisible;
+
               const targetY = sg.baseY + sg.index * gap;
-              if (Math.abs(sg.group.position.y - targetY) > 0.004) {
-                sg.group.position.y = THREE.MathUtils.damp(sg.group.position.y, targetY, 9, dt);
-                stillAnimating = true;
+              const targetX = mode === 'slide' && sg.index === activeIdx ? slideVec.x : 0;
+              const targetZ = mode === 'slide' && sg.index === activeIdx ? slideVec.z : 0;
+
+              if (instant) {
+                if (
+                  Math.abs(sg.group.position.x - targetX) > 0.001 ||
+                  Math.abs(sg.group.position.y - targetY) > 0.001 ||
+                  Math.abs(sg.group.position.z - targetZ) > 0.001
+                ) {
+                  sg.group.position.set(targetX, targetY, targetZ);
+                  storyMovedThisFrame = true;
+                }
               } else {
-                sg.group.position.y = targetY;
+                const dx = Math.abs(sg.group.position.x - targetX);
+                const dy = Math.abs(sg.group.position.y - targetY);
+                const dz = Math.abs(sg.group.position.z - targetZ);
+                if (dx > 0.004 || dy > 0.004 || dz > 0.004) {
+                  sg.group.position.x = THREE.MathUtils.damp(sg.group.position.x, targetX, 10, dt);
+                  sg.group.position.y = THREE.MathUtils.damp(sg.group.position.y, targetY, 10, dt);
+                  sg.group.position.z = THREE.MathUtils.damp(sg.group.position.z, targetZ, 10, dt);
+                  stillAnimating = true;
+                  storyMovedThisFrame = true;
+                } else {
+                  sg.group.position.set(targetX, targetY, targetZ);
+                }
               }
-              if (sg.index === eng.building.topVisibleIdx) {
-                topStoryActualY = sg.group.position.y;
+
+              // Update per-story GPU cutaway plane in-place (works during Stack, Solo, Slide, AND Explode!)
+              if (sg.index === cutTargetIdx && ratio < 0.985) {
+                sg.clipPlane.constant =
+                  sg.group.position.y + Math.max(0.35, (sg.height - 0.12) * ratio);
+              } else {
+                sg.clipPlane.constant = 1000;
               }
             }
-            // Keep cutaway plane locked to top visible story even while exploding
-            const ratio = cutawayRatioRef.current;
-            eng.building.clipPlane.constant =
-              ratio < 0.985
-                ? topStoryActualY + Math.max(0.35, (eng.building.topVisibleH - 0.12) * ratio)
-                : 1000;
 
-            // Keep selection helper box synced if object or story moved
+            // Toggle roof visibility cleanly without rebuilding!
+            if (eng.building.roofGroup) {
+              const roofStoryVisible =
+                mode === 'solo'
+                  ? activeIdx === eng.building.roofStoryIndex
+                  : showAll || activeIdx === eng.building.roofStoryIndex;
+              const topCutaway = cutTargetIdx === eng.building.roofStoryIndex && ratio < 0.985;
+              eng.building.roofGroup.visible =
+                showCeilingRoofRef.current && roofStoryVisible && !topCutaway;
+            }
+
+            // Recompute shadow map ONCE when a story finishes sliding/exploding (not every animation frame!)
+            if (wasStoryMoving && !storyMovedThisFrame) {
+              renderer.shadowMap.needsUpdate = true;
+            }
+            wasStoryMoving = storyMovedThisFrame;
+
             if (selectionBoxHelperRef.current && highlightedObjRef.current) {
-              selectionBoxHelperRef.current.box.setFromObject(highlightedObjRef.current);
+              selectionBoxHelperRef.current.box
+                .setFromObject(highlightedObjRef.current)
+                .expandByScalar(0.03);
               selectionBoxHelperRef.current.updateMatrixWorld(true);
             }
           }
 
           if (goalPos && goalLook) {
             const cam = eng.activeCamera;
-            cam.position.x = THREE.MathUtils.damp(cam.position.x, goalPos.x, 7, dt);
-            cam.position.y = THREE.MathUtils.damp(cam.position.y, goalPos.y, 7, dt);
-            cam.position.z = THREE.MathUtils.damp(cam.position.z, goalPos.z, 7, dt);
-            controls.target.x = THREE.MathUtils.damp(controls.target.x, goalLook.x, 7, dt);
-            controls.target.y = THREE.MathUtils.damp(controls.target.y, goalLook.y, 7, dt);
-            controls.target.z = THREE.MathUtils.damp(controls.target.z, goalLook.z, 7, dt);
+            cam.position.x = THREE.MathUtils.damp(cam.position.x, goalPos.x, 8, dt);
+            cam.position.y = THREE.MathUtils.damp(cam.position.y, goalPos.y, 8, dt);
+            cam.position.z = THREE.MathUtils.damp(cam.position.z, goalPos.z, 8, dt);
+            controls.target.x = THREE.MathUtils.damp(controls.target.x, goalLook.x, 8, dt);
+            controls.target.y = THREE.MathUtils.damp(controls.target.y, goalLook.y, 8, dt);
+            controls.target.z = THREE.MathUtils.damp(controls.target.z, goalLook.z, 8, dt);
 
             if (goalOrthoZoom !== null && cam instanceof THREE.OrthographicCamera) {
-              cam.zoom = THREE.MathUtils.damp(cam.zoom, goalOrthoZoom, 7, dt);
+              cam.zoom = THREE.MathUtils.damp(cam.zoom, goalOrthoZoom, 8, dt);
               cam.updateProjectionMatrix();
             }
 
@@ -379,6 +576,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
             ) {
               cam.position.copy(goalPos);
               controls.target.copy(goalLook);
+              if (goalOrthoZoom !== null && cam instanceof THREE.OrthographicCamera) {
+                cam.zoom = goalOrthoZoom;
+                cam.updateProjectionMatrix();
+              }
               goalPos = null;
               goalLook = null;
               goalOrthoZoom = null;
@@ -403,7 +604,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     };
 
     const setCameraGoal = (pos: THREE.Vector3, look: THREE.Vector3, orthoZoom?: number) => {
-      if (isSoftwareGl) {
+      if (isSoftwareGl || prefersReducedMotion()) {
         const eng = engineRef.current;
         if (eng) {
           eng.activeCamera.position.copy(pos);
@@ -434,7 +635,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     controls.addEventListener('start', onControlStart);
     controls.addEventListener('change', requestRender);
 
-    // Rock-Solid 3D Raycasting, Selection, Hover Feedback & Floor-Plane Dragging
+    // 3D Raycasting, Selection, Hover Feedback & Collider-Aware Floor-Plane Dragging
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     const dragPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -446,6 +647,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     let pendingDrag: {
       target: SelectionTarget;
       root: THREE.Object3D;
+      storyOffsetX: number;
+      storyOffsetZ: number;
       offsetX: number;
       offsetZ: number;
       baseRotation: number;
@@ -466,6 +669,17 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         return Boolean(st.assets.find((a) => a.id === target.id)?.locked);
       }
       return false;
+    };
+
+    const getVisibleClickables = (built: BuiltBuildingScene): THREE.Object3D[] => {
+      return built.clickables.filter((obj) => {
+        let cur: THREE.Object3D | null = obj;
+        while (cur) {
+          if (!cur.visible) return false;
+          cur = cur.parent;
+        }
+        return true;
+      });
     };
 
     const setPointerFromEvent = (e: PointerEvent) => {
@@ -501,7 +715,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
       if (!setPointerFromEvent(e)) return;
       raycaster.setFromCamera(pointer, eng.activeCamera);
-      const hits = raycaster.intersectObjects(eng.building.clickables, true);
+      const hits = raycaster.intersectObjects(getVisibleClickables(eng.building), true);
       if (hits.length === 0) return;
 
       const hitTarget = hits[0].object.userData.selectTarget as SelectionTarget | undefined;
@@ -514,15 +728,21 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         hitTarget.storyIndex === sel.storyIndex
       ) {
         const sg = eng.building.storyGroups.find((s) => s.index === sel.storyIndex);
-        const planeY = sg ? sg.group.position.y : 0;
-        dragPlane.constant = -planeY;
+        const storyOffX = sg ? sg.group.position.x : 0;
+        const storyOffY = sg ? sg.group.position.y : 0;
+        const storyOffZ = sg ? sg.group.position.z : 0;
+        dragPlane.constant = -storyOffY;
         if (raycaster.ray.intersectPlane(dragPlane, dragHitPt)) {
+          const localHitX = dragHitPt.x - storyOffX;
+          const localHitZ = dragHitPt.z - storyOffZ;
           const baseRot = -dragRoot.rotation.y;
           pendingDrag = {
             target: hitTarget,
             root: dragRoot,
-            offsetX: dragRoot.position.x - dragHitPt.x,
-            offsetZ: dragRoot.position.z - dragHitPt.z,
+            storyOffsetX: storyOffX,
+            storyOffsetZ: storyOffZ,
+            offsetX: dragRoot.position.x - localHitX,
+            offsetZ: dragRoot.position.z - localHitZ,
             baseRotation: baseRot,
             lastRotation: baseRot,
             active: false,
@@ -548,9 +768,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         if (!setPointerFromEvent(e)) return;
         raycaster.setFromCamera(pointer, eng.activeCamera);
         if (raycaster.ray.intersectPlane(dragPlane, dragHitPt)) {
-          const rawX = dragHitPt.x + pendingDrag.offsetX;
-          const rawZ = dragHitPt.z + pendingDrag.offsetZ;
-          const useSnap = snapEnabledRef.current && !e.altKey;
+          const rawX = dragHitPt.x - pendingDrag.storyOffsetX + pendingDrag.offsetX;
+          const rawZ = dragHitPt.z - pendingDrag.storyOffsetZ + pendingDrag.offsetZ;
+          const bypass = e.altKey;
+          const useSnap = snapEnabledRef.current && !bypass;
           const snap = Math.max(0.05, projectRef.current.gridSnap || 0.1524);
 
           if (pendingDrag.target.type === 'asset') {
@@ -576,6 +797,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
                   snapEnabled: useSnap,
                   gridStepM: snap,
                   excludeAssetId: asset.id,
+                  enforceColliders: !bypass,
                 }
               );
 
@@ -586,29 +808,40 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
               pendingDrag.moved = true;
 
               if (selectionBoxHelperRef.current) {
-                selectionBoxHelperRef.current.box.setFromObject(pendingDrag.root);
+                selectionBoxHelperRef.current.box
+                  .setFromObject(pendingDrag.root)
+                  .expandByScalar(0.03);
                 const mat = selectionBoxHelperRef.current.material as THREE.LineBasicMaterial;
                 if (harmony.conflicts.hasConflict) {
                   mat.color.setHex(
                     harmony.conflicts.severity === 'critical' ? 0xdc2626 : 0xd97706
                   );
-                } else if (harmony.snapKind === 'companion') {
+                } else if (harmony.colliderAdjusted || harmony.snapKind === 'companion') {
                   mat.color.setHex(0x059669);
                 } else {
                   mat.color.setHex(0x2563eb);
                 }
               }
 
-              if (harmony.conflicts.hasConflict && harmony.conflicts.primaryMessage) {
+              if (bypass && harmony.conflicts.hasConflict && harmony.conflicts.primaryMessage) {
+                setDragHud({
+                  text: `Alt bypass: ${harmony.conflicts.primaryMessage}`,
+                  tone: harmony.conflicts.severity === 'critical' ? 'red' : 'amber',
+                });
+              } else if (harmony.conflicts.hasConflict && harmony.conflicts.primaryMessage) {
                 setDragHud({
                   text: harmony.conflicts.primaryMessage,
                   tone: harmony.conflicts.severity === 'critical' ? 'red' : 'amber',
                 });
+              } else if (harmony.colliderMessage) {
+                setDragHud({ text: harmony.colliderMessage, tone: 'emerald' });
               } else if (harmony.snapLabel) {
                 setDragHud({
                   text: harmony.snapLabel,
                   tone: harmony.snapKind === 'companion' ? 'emerald' : 'blue',
                 });
+              } else if (bypass) {
+                setDragHud({ text: 'Alt: Free overlap', tone: 'amber' });
               } else {
                 setDragHud(null);
               }
@@ -618,33 +851,64 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
             }
           }
 
-          const nx = useSnap ? Math.round(rawX / snap) * snap : Number(rawX.toFixed(3));
-          const nz = useSnap ? Math.round(rawZ / snap) * snap : Number(rawZ.toFixed(3));
-          if (
-            Math.abs(nx - pendingDrag.root.position.x) > 0.001 ||
-            Math.abs(nz - pendingDrag.root.position.z) > 0.001
-          ) {
-            pendingDrag.root.position.x = nx;
-            pendingDrag.root.position.z = nz;
-            pendingDrag.moved = true;
-            if (selectionBoxHelperRef.current) {
-              selectionBoxHelperRef.current.box.setFromObject(pendingDrag.root);
+          if (pendingDrag.target.type === 'pillar') {
+            const st = projectRef.current.stories.find(
+              (s) => s.index === pendingDrag!.target.storyIndex
+            );
+            const pillar = st?.pillars.find((p) => p.id === pendingDrag!.target.id);
+            const snappedX = useSnap ? Math.round(rawX / snap) * snap : Number(rawX.toFixed(3));
+            const snappedZ = useSnap ? Math.round(rawZ / snap) * snap : Number(rawZ.toFixed(3));
+            const resolved =
+              st && pillar
+                ? resolvePillarColliderPose(
+                    {
+                      id: pillar.id,
+                      x: snappedX,
+                      z: snappedZ,
+                      width: pillar.width,
+                      depth: pillar.depth,
+                      rotation: pillar.rotation,
+                    },
+                    st,
+                    { excludePillarId: pillar.id, bypass }
+                  )
+                : { x: snappedX, z: snappedZ, slid: false, pushedBy: null };
+
+            if (
+              Math.abs(resolved.x - pendingDrag.root.position.x) > 0.001 ||
+              Math.abs(resolved.z - pendingDrag.root.position.z) > 0.001
+            ) {
+              pendingDrag.root.position.x = resolved.x;
+              pendingDrag.root.position.z = resolved.z;
+              pendingDrag.moved = true;
+              if (selectionBoxHelperRef.current) {
+                selectionBoxHelperRef.current.box
+                  .setFromObject(pendingDrag.root)
+                  .expandByScalar(0.03);
+              }
+              if (resolved.slid && resolved.pushedBy) {
+                setDragHud({ text: `Cleared ${resolved.pushedBy}`, tone: 'emerald' });
+              } else if (bypass) {
+                setDragHud({ text: 'Alt: Free overlap', tone: 'amber' });
+              } else {
+                setDragHud(null);
+              }
+              requestRender();
             }
-            requestRender();
           }
         }
         return;
       }
 
-      // Lightweight throttled hover cursor feedback (only when pointer is over the 3D canvas and not orbiting)
+      // Throttled hover cursor feedback
       if (pointerDownOnCanvas || e.target !== renderer.domElement) return;
       const now = performance.now();
-      if (now - lastHoverCheck < 45) return;
+      if (now - lastHoverCheck < 50) return;
       lastHoverCheck = now;
 
       if (!setPointerFromEvent(e)) return;
       raycaster.setFromCamera(pointer, eng.activeCamera);
-      const hits = raycaster.intersectObjects(eng.building.clickables, true);
+      const hits = raycaster.intersectObjects(getVisibleClickables(eng.building), true);
       if (hits.length > 0) {
         const hitTarget = hits[0].object.userData.selectTarget as SelectionTarget | undefined;
         const sel = selectionRef.current;
@@ -701,7 +965,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       if (!eng || !eng.building) return;
       if (!setPointerFromEvent(e)) return;
       raycaster.setFromCamera(pointer, eng.activeCamera);
-      const hits = raycaster.intersectObjects(eng.building.clickables, true);
+      const hits = raycaster.intersectObjects(getVisibleClickables(eng.building), true);
       if (hits.length > 0) {
         const hitObj = hits[0].object;
         const target = hitObj.userData.selectTarget as SelectionTarget | undefined;
@@ -776,6 +1040,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       activeCamera: initialCamera,
       controls,
       building: null,
+      environment: null,
       isSoftwareGl,
       requestRender,
       setCameraGoal,
@@ -799,6 +1064,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       window.removeEventListener('blur', cancelActiveDrag);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
+      clearSelectionHighlight();
       controls.dispose();
       envTex.dispose();
       groundGeo.dispose();
@@ -808,6 +1074,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         selectionBoxHelperRef.current.dispose();
         selectionBoxHelperRef.current = null;
       }
+      if (engineRef.current?.environment) {
+        disposeEnvironmentScene(engineRef.current.environment);
+      }
       if (engineRef.current?.building) {
         disposeBuiltScene(engineRef.current.building);
       }
@@ -816,57 +1085,53 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     };
   }, []);
 
-  // Lighting & Sky Preset updates
+  // 1. Lighting & Atmosphere updates (zero geometry rebuild!)
   useEffect(() => {
     const eng = engineRef.current;
     if (!eng) return;
-
-    eng.scene.background = getSkyBackdropTexture(lightingPreset);
-    const groundMat = eng.ground.material as THREE.MeshStandardMaterial;
-
-    if (lightingPreset === 'daylight') {
-      eng.scene.fog = new THREE.Fog(0xdbe8f5, 62, 165);
-      eng.hemi.color.setHex(0xe8f4ff);
-      eng.hemi.groundColor.setHex(0x9ea9b5);
-      eng.hemi.intensity = 0.88;
-      eng.keyLight.color.setHex(0xfff9ee);
-      eng.keyLight.intensity = 1.72;
-      eng.keyLight.position.set(24, 36, 24);
-      eng.rimLight.color.setHex(0xbfe0ff);
-      eng.rimLight.intensity = 0.52;
-      eng.renderer.toneMappingExposure = 1.06;
-      groundMat.color.setHex(0xdde5da);
-      eng.gridHelper.visible = !showSiteContext;
-    } else if (lightingPreset === 'golden') {
-      eng.scene.fog = new THREE.Fog(0xf0d6bc, 58, 155);
-      eng.hemi.color.setHex(0xffe1c2);
-      eng.hemi.groundColor.setHex(0x8c7b6b);
-      eng.hemi.intensity = 0.82;
-      eng.keyLight.color.setHex(0xffb56b);
-      eng.keyLight.intensity = 2.02;
-      eng.keyLight.position.set(34, 16, 22);
-      eng.rimLight.color.setHex(0x9ab8e8);
-      eng.rimLight.intensity = 0.55;
-      eng.renderer.toneMappingExposure = 1.04;
-      groundMat.color.setHex(0xd9d2c7);
-      eng.gridHelper.visible = !showSiteContext;
-    } else {
-      eng.scene.fog = new THREE.Fog(0xf0f4f8, 56, 145);
-      eng.hemi.color.setHex(0xf8fafc);
-      eng.hemi.groundColor.setHex(0xcbd5e1);
-      eng.hemi.intensity = 1.05;
-      eng.keyLight.color.setHex(0xffffff);
-      eng.keyLight.intensity = 1.38;
-      eng.keyLight.position.set(20, 30, 20);
-      eng.rimLight.color.setHex(0xdbeafe);
-      eng.rimLight.intensity = 0.45;
-      eng.renderer.toneMappingExposure = 1.08;
-      groundMat.color.setHex(0xf1f5f9);
-      eng.gridHelper.visible = true;
-    }
+    applyEnvironmentAtmosphere(
+      eng.scene,
+      eng.hemi,
+      eng.keyLight,
+      eng.rimLight,
+      eng.ground,
+      eng.gridHelper,
+      eng.renderer,
+      lightingPreset,
+      environmentPreset
+    );
     eng.renderer.shadowMap.needsUpdate = true;
     eng.requestRender();
-  }, [lightingPreset, showSiteContext]);
+  }, [lightingPreset, environmentPreset]);
+
+  // 2. Decoupled Environment Subtree rebuild (only runs when preset, plot, setbacks, or story count changes!)
+  const envSignature = useMemo(
+    () =>
+      JSON.stringify({
+        environmentPreset,
+        showSetbacks,
+        plot: project.plot ?? null,
+        bnbc: project.bnbc ?? null,
+        storyCount: project.stories.length,
+        footprint: project.stories[0]?.slabs.map((s) => [s.x, s.z, s.width, s.depth]) ?? [],
+      }),
+    [environmentPreset, showSetbacks, project.plot, project.bnbc, project.stories]
+  );
+
+  useEffect(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    if (eng.environment) {
+      eng.scene.remove(eng.environment.root);
+      disposeEnvironmentScene(eng.environment);
+      eng.environment = null;
+    }
+    const builtEnv = buildEnvironmentScene(project, environmentPreset, showSetbacks);
+    eng.environment = builtEnv;
+    eng.scene.add(builtEnv.root);
+    eng.renderer.shadowMap.needsUpdate = true;
+    eng.requestRender();
+  }, [envSignature]);
 
   const computeFramingDistance = (
     radius: number,
@@ -882,11 +1147,11 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
   };
 
   // Sync in-place 3D selection highlight & crisp bounding box (ZERO scene rebuild!)
-  const syncSelectionVisuals = (eng: NonNullable<typeof engineRef.current>, sel: SelectionTarget | null) => {
-    if (highlightedObjRef.current) {
-      setObjectHighlight(highlightedObjRef.current, false);
-      highlightedObjRef.current = null;
-    }
+  const syncSelectionVisuals = (
+    eng: NonNullable<typeof engineRef.current>,
+    sel: SelectionTarget | null
+  ) => {
+    clearSelectionHighlight();
     if (selectionBoxHelperRef.current) {
       eng.scene.remove(selectionBoxHelperRef.current);
       selectionBoxHelperRef.current.dispose();
@@ -896,8 +1161,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     if (sel && eng.building) {
       const obj = eng.building.selectableMap.get(selectionKey(sel));
       if (obj) {
-        setObjectHighlight(obj, true);
-        highlightedObjRef.current = obj;
+        applySelectionHighlight(obj);
         const box = new THREE.Box3().setFromObject(obj);
         if (!box.isEmpty()) {
           box.expandByScalar(0.03);
@@ -916,9 +1180,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     syncSelectionVisuals(eng, selection);
   }, [selection]);
 
-  // Zero-rebuild structural signature: ignores asset transform-only edits (x, z, rotation, elevationY, flipX)
-  // so moving/rotating/flipping assets in 2D or 3D syncs in-place in < 0.1ms with zero scene rebuilds!
-  const explodedView = explodeGap > 0.05;
+  // 3. Structural Building Signature — completely excludes cutaway, explode, solo/slide, roof toggle, & environment!
   const sceneStructureKey = useMemo(() => {
     const storiesSig = project.stories.map((st) => ({
       index: st.index,
@@ -931,8 +1193,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       rooms: st.rooms,
       assets: st.assets.map((a) => {
         const def = getAssetDefinition(a.assetId);
-        // Include stair position when roof Chilerkotha is visible so stairhead tracks stair
-        const trackPos = Boolean(def?.isStair && showCeilingRoof);
+        const trackPos = Boolean(def?.isStair);
         const stStatus = physics.elements[a.id]?.status;
         return [
           a.id,
@@ -948,36 +1209,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     }));
     return JSON.stringify({
       id: project.id,
-      plot: showSiteContext ? project.plot : null,
-      bnbc: project.bnbc,
-      activeStoryIndex,
-      showAllStories,
-      showCeilingRoof,
-      cutawayRatio,
-      explodedView,
       heatmapMode,
       xrayStructural,
-      showSetbacks,
       storiesSig,
     });
-  }, [
-    project.id,
-    project.plot,
-    project.bnbc,
-    project.stories,
-    physics.elements,
-    showSiteContext,
-    activeStoryIndex,
-    showAllStories,
-    showCeilingRoof,
-    cutawayRatio,
-    explodedView,
-    heatmapMode,
-    xrayStructural,
-    showSetbacks,
-  ]);
+  }, [project.id, project.stories, physics.elements, heatmapMode, xrayStructural]);
 
-  // Rebuild architectural building meshes with strict zero-leak disposal & instant in-place asset transform sync
   const lastProjectIdRef = useRef<string>('');
   const lastStructureKeyRef = useRef<string>('');
   const rebuildTimerRef = useRef<number | null>(null);
@@ -985,7 +1222,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
   useEffect(() => {
     const eng = engineRef.current;
 
-    // Fast path: ONLY asset transforms (x, z, rotation, elevationY, flipX) changed -> update in-place!
+    // Fast path: ONLY asset transforms changed -> update in-place in < 0.1ms!
     if (eng?.building && lastStructureKeyRef.current === sceneStructureKey) {
       let updatedAny = false;
       for (const story of project.stories) {
@@ -1020,12 +1257,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       const e2 = engineRef.current;
       if (!e2) return;
 
+      clearSelectionHighlight();
       if (selectionBoxHelperRef.current) {
         e2.scene.remove(selectionBoxHelperRef.current);
         selectionBoxHelperRef.current.dispose();
         selectionBoxHelperRef.current = null;
       }
-      highlightedObjRef.current = null;
 
       if (e2.building) {
         e2.scene.remove(e2.building.root);
@@ -1033,29 +1270,23 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         e2.building = null;
       }
 
-      const maxStoryIdx = Math.max(0, ...project.stories.map((s) => s.index));
-      const effectiveProject = showSiteContext ? project : { ...project, plot: undefined };
-
-      const built = buildBuildingScene(effectiveProject, {
-        activeStoryIndex,
-        visibleMaxStoryIndex: showAllStories ? maxStoryIdx : activeStoryIndex,
-        cutawayRatio,
-        explodedView,
+      const built = buildBuildingScene(project, {
         heatmapMode,
         xrayStructural,
-        showSetbacks,
-        showCeilingRoof: showCeilingRoof && cutawayRatio >= 0.99,
-        selected: null,
         physics,
       });
 
+      // Initialize story group transforms directly to current inspect state (no jump on rebuild)
+      const mode = floorInspectModeRef.current;
+      const activeIdx = activeStoryIndexRef.current;
+      const gap = mode === 'solo' ? 0 : explodeGapRef.current;
+      const slideVec = computeSlideOffset(project, built.buildingBounds);
       for (const sg of built.storyGroups) {
-        sg.group.position.y = sg.baseY + sg.index * explodeGapRef.current;
-      }
-      const topSg = built.storyGroups.find((s) => s.index === built.topVisibleIdx);
-      if (topSg && cutawayRatio < 0.985) {
-        built.clipPlane.constant =
-          topSg.group.position.y + Math.max(0.35, (built.topVisibleH - 0.12) * cutawayRatio);
+        sg.group.position.set(
+          mode === 'slide' && sg.index === activeIdx ? slideVec.x : 0,
+          sg.baseY + sg.index * gap,
+          mode === 'slide' && sg.index === activeIdx ? slideVec.z : 0
+        );
       }
 
       e2.building = built;
@@ -1066,17 +1297,22 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       const r = built.boundsRadius;
       e2.keyLight.target.position.copy(c);
       e2.keyLight.target.updateMatrixWorld();
-      const sBound = Math.max(22, r * 1.7);
+      const sBound = Math.max(22, r * 1.9);
       e2.keyLight.shadow.camera.left = -sBound;
       e2.keyLight.shadow.camera.right = sBound;
       e2.keyLight.shadow.camera.top = sBound;
       e2.keyLight.shadow.camera.bottom = -sBound;
       e2.keyLight.shadow.camera.updateProjectionMatrix();
 
+      // Adaptive 2.5D orthographic clip planes so tall/exploded structures never slice
+      e2.orthoCamera.near = -Math.max(140, r * 6);
+      e2.orthoCamera.far = Math.max(360, r * 14);
+      e2.orthoCamera.updateProjectionMatrix();
+
       if (lastProjectIdRef.current !== project.id) {
         lastProjectIdRef.current = project.id;
         const d = computeFramingDistance(r, e2.activeCamera);
-        const orthoZoom = Math.max(0.42, Math.min(1.25, 10.2 / r));
+        const orthoZoom = Math.max(0.42, Math.min(1.22, 10.2 / r));
         _targetPos.set(c.x + d * 0.62, c.y + d * 0.44, c.z + d * 0.72);
         _targetLook.copy(c);
         e2.setCameraGoal(_targetPos, _targetLook, orthoZoom);
@@ -1093,11 +1329,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     }
 
     if (isDragging2D) {
-      // Defer heavy 3D geometry rebuild briefly while dragging structural elements in 2D
       rebuildTimerRef.current = window.setTimeout(() => {
         rebuildTimerRef.current = null;
         performRebuild();
-      }, 140);
+      }, 130);
     } else {
       performRebuild();
     }
@@ -1108,26 +1343,52 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         rebuildTimerRef.current = null;
       }
     };
-  }, [
-    project,
-    physics,
-    sceneStructureKey,
-    showSiteContext,
-    activeStoryIndex,
-    showAllStories,
-    showCeilingRoof,
-    cutawayRatio,
-    explodedView,
-    heatmapMode,
-    xrayStructural,
-    showSetbacks,
-    isDragging2D,
-  ]);
+  }, [project, physics, sceneStructureKey, heatmapMode, xrayStructural, isDragging2D]);
 
+  // 4. Instant zero-rebuild updates for cutaway, explode, roof, & showAllStories
   useEffect(() => {
-    engineRef.current?.requestRender();
-  }, [explodeGap]);
+    const eng = engineRef.current;
+    if (!eng) return;
+    eng.renderer.shadowMap.needsUpdate = true;
+    eng.requestRender();
+  }, [explodeGap, cutawayRatio, showCeilingRoof, showAllStories]);
 
+  // 5. Smart camera re-targeting when user switches Active Floor or Floor Inspect Mode (Solo / Slide / Stack)
+  const prevInspectKeyRef = useRef<string>(`${activeStoryIndex}:${floorInspectMode}`);
+  useEffect(() => {
+    const eng = engineRef.current;
+    const key = `${activeStoryIndex}:${floorInspectMode}`;
+    if (!eng || !eng.building) {
+      prevInspectKeyRef.current = key;
+      return;
+    }
+
+    eng.renderer.shadowMap.needsUpdate = true;
+    eng.requestRender();
+
+    if (prevInspectKeyRef.current === key) return;
+    prevInspectKeyRef.current = key;
+
+    const sg = eng.building.storyGroups.find((s) => s.index === activeStoryIndex);
+    if (!sg) return;
+
+    const gap = floorInspectMode === 'solo' ? 0 : explodeGapRef.current;
+    const slideVec = computeSlideOffset(projectRef.current, eng.building.buildingBounds);
+    const targetX = sg.centerX + (floorInspectMode === 'slide' ? slideVec.x : 0);
+    const targetY =
+      floorInspectMode === 'stack' && showAllStoriesRef.current && gap < 0.05
+        ? eng.building.boundsCenter.y
+        : sg.baseY + sg.index * gap + sg.height * 0.42;
+    const targetZ = sg.centerZ + (floorInspectMode === 'slide' ? slideVec.z : 0);
+
+    // Preserve the user's current viewing angle by translating camera with the exact target delta
+    const offset = eng.activeCamera.position.clone().sub(eng.controls.target);
+    _targetLook.set(targetX, targetY, targetZ);
+    _targetPos.copy(_targetLook).add(offset);
+    eng.setCameraGoal(_targetPos, _targetLook);
+  }, [activeStoryIndex, floorInspectMode]);
+
+  // 6. Switch between 2.5D Orthographic & 3D Perspective camera cleanly
   useEffect(() => {
     const eng = engineRef.current;
     if (!eng) return;
@@ -1138,14 +1399,14 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     if (viewMode === '2.5d') {
       eng.activeCamera = eng.orthoCamera;
       eng.controls.object = eng.orthoCamera;
-      const dist = r * 2.25;
+      const dist = r * 2.35;
       _targetPos.set(c.x + dist, c.y + dist * 0.85, c.z + dist);
       _targetLook.copy(c);
       const minSpan = Math.min(
         eng.orthoCamera.right - eng.orthoCamera.left,
         eng.orthoCamera.top - eng.orthoCamera.bottom
       );
-      const zoom = Math.max(0.4, Math.min(1.25, (minSpan * 0.42) / Math.max(4, r)));
+      const zoom = Math.max(0.4, Math.min(1.22, (minSpan * 0.42) / Math.max(4, r)));
       eng.setCameraGoal(_targetPos, _targetLook, zoom);
     } else {
       eng.activeCamera = eng.perspCamera;
@@ -1157,42 +1418,54 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     }
   }, [viewMode, compact]);
 
-  useImperativeHandle(ref, () => ({
-    applyCameraPreset: (preset: CameraPreset) => {
-      const eng = engineRef.current;
-      if (!eng) return;
-      const c = eng.building?.boundsCenter ?? new THREE.Vector3(5, 2.5, 5);
-      const r = eng.building?.boundsRadius ?? 10;
+  const applyCameraPresetInternal = (preset: CameraPreset) => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    const activeSg = eng.building?.storyGroups.find((s) => s.index === activeStoryIndexRef.current);
+    const useActiveFocus =
+      activeSg && (floorInspectModeRef.current === 'solo' || floorInspectModeRef.current === 'slide');
 
-      switch (preset) {
-        case 'street':
-          _targetPos.set(c.x + r * 0.68, 2.2, c.z + r * 1.95);
-          _targetLook.set(c.x, Math.max(2.4, c.y * 0.85), c.z);
-          break;
-        case 'isometric':
-          _targetPos.set(c.x + r * 2.0, c.y + r * 1.65, c.z + r * 2.0);
-          _targetLook.copy(c);
-          break;
-        case 'front':
-          _targetPos.set(c.x, c.y + r * 0.25, c.z + r * 2.15);
-          _targetLook.copy(c);
-          break;
-        case 'top':
-          _targetPos.set(c.x, c.y + r * 2.45, c.z + 0.05);
-          _targetLook.copy(c);
-          break;
-        case 'corner':
-          _targetPos.set(c.x - r * 1.45, c.y + r * 0.68, c.z + r * 1.5);
-          _targetLook.copy(c);
-          break;
-        case 'exterior':
-        default:
-          _targetPos.set(c.x + r * 1.5, c.y + r * 1.0, c.z + r * 1.75);
-          _targetLook.copy(c);
-          break;
-      }
-      eng.setCameraGoal(_targetPos, _targetLook, 1.0);
-    },
+    const c = useActiveFocus
+      ? new THREE.Vector3(
+          activeSg.centerX + activeSg.group.position.x,
+          activeSg.group.position.y + activeSg.height * 0.45,
+          activeSg.centerZ + activeSg.group.position.z
+        )
+      : eng.building?.boundsCenter ?? new THREE.Vector3(5, 2.5, 5);
+    const r = eng.building?.boundsRadius ?? 10;
+
+    switch (preset) {
+      case 'street':
+        _targetPos.set(c.x + r * 0.68, 2.2, c.z + r * 1.95);
+        _targetLook.set(c.x, Math.max(2.4, c.y * 0.85), c.z);
+        break;
+      case 'isometric':
+        _targetPos.set(c.x + r * 2.0, c.y + r * 1.65, c.z + r * 2.0);
+        _targetLook.copy(c);
+        break;
+      case 'front':
+        _targetPos.set(c.x, c.y + r * 0.25, c.z + r * 2.15);
+        _targetLook.copy(c);
+        break;
+      case 'top':
+        _targetPos.set(c.x, c.y + r * 2.45, c.z + 0.05);
+        _targetLook.copy(c);
+        break;
+      case 'corner':
+        _targetPos.set(c.x - r * 1.45, c.y + r * 0.68, c.z + r * 1.5);
+        _targetLook.copy(c);
+        break;
+      case 'exterior':
+      default:
+        _targetPos.set(c.x + r * 1.5, c.y + r * 1.0, c.z + r * 1.75);
+        _targetLook.copy(c);
+        break;
+    }
+    eng.setCameraGoal(_targetPos, _targetLook, 1.0);
+  };
+
+  useImperativeHandle(ref, () => ({
+    applyCameraPreset: applyCameraPresetInternal,
     exportSnapshotPng: () => {
       const eng = engineRef.current;
       if (!eng) return null;
@@ -1201,11 +1474,13 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     },
   }));
 
+  const multiStory = project.stories.length > 1;
+
   return (
-    <div className="relative w-full h-full overflow-hidden bg-[#eef3f8]">
+    <div className="relative w-full h-full overflow-hidden bg-[#f8fafc]">
       <div ref={mountRef} className="w-full h-full" />
 
-      {/* Live 3D Asset Harmony Snap & Overlap Feedback */}
+      {/* Live 3D Mesh Collider & Asset Harmony HUD */}
       {dragHud && (
         <div
           className={`pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 px-2.5 py-1 rounded-md text-xs font-medium text-white shadow-sm ${
@@ -1222,13 +1497,211 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         </div>
       )}
 
-      {/* Quiet contextual 3D interaction hint */}
-      <div className="pointer-events-none hidden sm:block absolute bottom-3 left-3 bg-white/90 border border-slate-200/80 rounded-md px-2 py-1 text-[11px] text-slate-600">
+      {/* Collapsible On-Canvas 2.5D / 3D Inspection & Environment Dock (solid white, zero backdrop-filter) */}
+      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center max-w-[calc(100%-20px)]">
+          {dockExpanded ? (
+            <div className="bg-white border border-slate-200 rounded-lg shadow-sm text-slate-800">
+              {/* Optional Explode & Cutaway Slider Strip */}
+              {slidersOpen && (
+                <div className="flex flex-wrap items-center gap-4 px-3 py-2 border-b border-slate-200 bg-slate-50 rounded-t-lg text-xs">
+                  {multiStory && onChangeExplodeGap && (
+                    <label className="flex items-center gap-2">
+                      <span className="font-medium text-slate-600">Explode</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={4.5}
+                        step={0.1}
+                        value={explodeGap}
+                        onChange={(e) => onChangeExplodeGap(Number(e.target.value))}
+                        className="w-24 accent-blue-700"
+                      />
+                      <span className="w-10 text-right tabular-nums text-slate-700 font-medium">
+                        {explodeGap < 0.05 ? 'Off' : `${explodeGap.toFixed(1)}m`}
+                      </span>
+                    </label>
+                  )}
+
+                  {onChangeCutawayRatio && (
+                    <label className="flex items-center gap-2">
+                      <span className="font-medium text-slate-600">Cutaway</span>
+                      <input
+                        type="range"
+                        min={25}
+                        max={100}
+                        step={5}
+                        value={Math.round(cutawayRatio * 100)}
+                        onChange={(e) => onChangeCutawayRatio(Number(e.target.value) / 100)}
+                        className="w-24 accent-blue-700"
+                      />
+                      <span className="w-10 text-right tabular-nums text-slate-700 font-medium">
+                        {cutawayRatio >= 0.99 ? 'Full' : `${Math.round(cutawayRatio * 100)}%`}
+                      </span>
+                    </label>
+                  )}
+
+                  <div className="flex items-center gap-1 ml-auto">
+                    {(['isometric', 'front', 'top'] as CameraPreset[]).map((cam) => (
+                      <button
+                        key={cam}
+                        type="button"
+                        onClick={() => applyCameraPresetInternal(cam)}
+                        className="px-2 py-0.5 rounded border border-slate-200 bg-white text-[11px] font-medium text-slate-700 hover:bg-slate-100 capitalize transition-colors"
+                      >
+                        {cam === 'isometric' ? 'Iso' : cam}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Main Single-Row Compact Inspection Bar */}
+              <div className="flex flex-wrap items-center gap-2 px-2.5 py-1.5 text-xs">
+                {/* Floor Selector Buttons */}
+                {onSelectStory && (
+                  <div className="flex items-center gap-1" role="group" aria-label="Select floor">
+                    <Layers size={13} className="text-slate-400 mr-0.5 shrink-0" />
+                    {project.stories.map((st) => {
+                      const active = st.index === activeStoryIndex;
+                      const shortLabel = st.index === 0 ? 'G' : `F${st.index + 1}`;
+                      return (
+                        <button
+                          key={st.id}
+                          type="button"
+                          onClick={() => onSelectStory(st.index)}
+                          title={`Inspect ${st.name}`}
+                          className={`px-2 py-1 rounded text-[11px] font-semibold tabular-nums transition-colors ${
+                            active
+                              ? 'bg-blue-700 text-white'
+                              : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                          }`}
+                        >
+                          {shortLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {onSelectStory && onChangeFloorInspectMode && (
+                  <div className="w-px h-4 bg-slate-200 shrink-0" />
+                )}
+
+                {/* Floor Inspection Mode Segmented Control */}
+                {onChangeFloorInspectMode && (
+                  <div
+                    className="flex items-center bg-slate-100 p-0.5 rounded-md"
+                    role="group"
+                    aria-label="Floor view mode"
+                  >
+                    {INSPECT_OPTIONS.map((opt) => {
+                      const active = floorInspectMode === opt.id;
+                      const disabled = !multiStory && opt.id === 'slide';
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => onChangeFloorInspectMode(opt.id)}
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                            active
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : disabled
+                              ? 'text-slate-300 cursor-not-allowed'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {onChangeEnvironmentPreset && (
+                  <>
+                    <div className="w-px h-4 bg-slate-200 shrink-0" />
+                    {/* 4-Mode Environment Switcher */}
+                    <div
+                      className="flex items-center bg-slate-100 p-0.5 rounded-md"
+                      role="group"
+                      aria-label="3D environment"
+                    >
+                      {ENV_OPTIONS.map((env) => {
+                        const active = environmentPreset === env.id;
+                        return (
+                          <button
+                            key={env.id}
+                            type="button"
+                            onClick={() => onChangeEnvironmentPreset(env.id)}
+                            className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                              active
+                                ? 'bg-white text-slate-900 shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            {env.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+
+                <div className="w-px h-4 bg-slate-200 shrink-0" />
+
+                {/* Quick Explode & Cutaway Drawer Toggle */}
+                <button
+                  type="button"
+                  onClick={() => setSlidersOpen((v) => !v)}
+                  title="Explode & cutaway sliders"
+                  className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium transition-colors ${
+                    slidersOpen || explodeGap > 0.05 || cutawayRatio < 0.99
+                      ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  <SlidersHorizontal size={12} />
+                  <span className="hidden md:inline">Cut &amp; Explode</span>
+                </button>
+
+                {/* Collapse Dock Toggle */}
+                <button
+                  type="button"
+                  onClick={() => setDockExpanded(false)}
+                  title="Minimize controls (H)"
+                  className="p-1 rounded text-slate-500 hover:bg-slate-100 hover:text-slate-800 transition-colors"
+                >
+                  <ChevronDown size={14} />
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setDockExpanded(true)}
+              title="Show floor & environment controls (H)"
+              className="flex items-center gap-1.5 px-2.5 py-1 bg-white border border-slate-200 rounded-md shadow-xs text-[11px] font-medium text-slate-700 hover:bg-slate-50 transition-colors"
+            >
+              <MoveHorizontal size={12} className="text-blue-700" />
+              <span>
+                {activeStoryIndex === 0 ? 'G' : `F${activeStoryIndex + 1}`} ·{' '}
+                {INSPECT_OPTIONS.find((o) => o.id === floorInspectMode)?.label} ·{' '}
+                {ENV_OPTIONS.find((e) => e.id === environmentPreset)?.label}
+              </span>
+              <ChevronUp size={13} className="text-slate-400" />
+            </button>
+          )}
+      </div>
+
+      {/* Quiet contextual 3D interaction hint (solid white, zero backdrop blur) */}
+      <div className="pointer-events-none hidden lg:flex items-center gap-1.5 absolute top-3 left-3 bg-white border border-slate-200 rounded-md px-2 py-1 text-[11px] text-slate-600">
+        <Maximize2 size={11} className="text-slate-400" />
         {selection && (selection.type === 'asset' || selection.type === 'pillar')
-          ? 'Drag selected item to snap & align · Hold Alt for free move · R rotates'
+          ? 'Drag to move with collider guard · Hold Alt to overlap · R rotates'
           : selection?.type === 'opening'
-          ? 'Click door again to open or close · Drag empty space to orbit'
-          : 'Drag to orbit · Right-drag to pan · Click element to select'}
+          ? 'Click door again to swing · Drag empty space to orbit'
+          : 'Drag to orbit · Right-drag to pan · Click to select'}
       </div>
 
       {contextLost && (

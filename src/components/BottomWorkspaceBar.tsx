@@ -36,7 +36,9 @@ import {
   BlueprintSheetMode,
   BuildingProject,
   DimensionBasis,
+  EnvironmentPreset,
   ExperienceMode,
+  FloorInspectMode,
   LightingPreset,
   SelectionTarget,
   Story,
@@ -62,7 +64,8 @@ interface BottomWorkspaceBarProps {
   xrayStructural: boolean;
   showSetbacks: boolean;
   lightingPreset: LightingPreset;
-  showSiteContext: boolean;
+  environmentPreset: EnvironmentPreset;
+  floorInspectMode: FloorInspectMode;
   cutawayRatio: number;
   explodeGap: number;
   inspectorOpen: boolean;
@@ -105,7 +108,8 @@ interface BottomWorkspaceBarProps {
   onToggleXray: () => void;
   onToggleAllStories: () => void;
   onToggleCeilingRoof: () => void;
-  onToggleSiteContext: () => void;
+  onChangeEnvironmentPreset: (preset: EnvironmentPreset) => void;
+  onChangeFloorInspectMode: (mode: FloorInspectMode) => void;
   onChangeLightingPreset: (preset: LightingPreset) => void;
   onChangeCutaway: (ratio: number) => void;
   onChangeExplode: (gap: number) => void;
@@ -142,7 +146,8 @@ export const BottomWorkspaceBar: React.FC<BottomWorkspaceBarProps> = ({
   xrayStructural,
   showSetbacks,
   lightingPreset,
-  showSiteContext,
+  environmentPreset,
+  floorInspectMode,
   cutawayRatio,
   explodeGap,
   inspectorOpen,
@@ -185,7 +190,8 @@ export const BottomWorkspaceBar: React.FC<BottomWorkspaceBarProps> = ({
   onToggleXray,
   onToggleAllStories,
   onToggleCeilingRoof,
-  onToggleSiteContext,
+  onChangeEnvironmentPreset,
+  onChangeFloorInspectMode,
   onChangeLightingPreset,
   onChangeCutaway,
   onChangeExplode,
@@ -938,6 +944,37 @@ export const BottomWorkspaceBar: React.FC<BottomWorkspaceBarProps> = ({
                   </div>
                 </div>
 
+                <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                  <span className="block text-[11px] font-semibold text-slate-900">
+                    Floor inspection
+                  </span>
+                  <div className="grid grid-cols-3 gap-1 bg-slate-100 p-0.5 rounded-md border border-slate-200">
+                    {(
+                      [
+                        { id: 'stack', label: 'Stack' },
+                        { id: 'solo', label: 'Solo' },
+                        { id: 'slide', label: 'Slide out' },
+                      ] as { id: FloorInspectMode; label: string }[]
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        disabled={sorted.length <= 1 && m.id === 'slide'}
+                        onClick={() => onChangeFloorInspectMode(m.id)}
+                        className={`py-1 text-[11px] font-medium rounded transition-colors ${
+                          floorInspectMode === m.id
+                            ? 'bg-white text-blue-700 shadow-xs'
+                            : sorted.length <= 1 && m.id === 'slide'
+                            ? 'text-slate-300 cursor-not-allowed'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 <label className="block space-y-1 pt-2 border-t border-slate-100">
                   <div className="flex items-center justify-between text-xs text-slate-700">
                     <span>Section cutaway</span>
@@ -959,7 +996,7 @@ export const BottomWorkspaceBar: React.FC<BottomWorkspaceBarProps> = ({
                 {sorted.length > 1 && (
                   <label className="block space-y-1">
                     <div className="flex items-center justify-between text-xs text-slate-700">
-                      <span>Separate floors</span>
+                      <span>Vertical explode</span>
                       <span className="tabular-nums font-mono text-[11px] text-slate-500">
                         {explodeGap.toFixed(1)}m
                       </span>
@@ -967,7 +1004,7 @@ export const BottomWorkspaceBar: React.FC<BottomWorkspaceBarProps> = ({
                     <input
                       type="range"
                       min={0}
-                      max={2.6}
+                      max={4.5}
                       step={0.1}
                       value={explodeGap}
                       onChange={(e) => onChangeExplode(parseFloat(e.target.value))}
@@ -975,6 +1012,35 @@ export const BottomWorkspaceBar: React.FC<BottomWorkspaceBarProps> = ({
                     />
                   </label>
                 )}
+
+                <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                  <span className="block text-[11px] font-semibold text-slate-900">
+                    Environment
+                  </span>
+                  <div className="grid grid-cols-2 gap-1 bg-slate-100 p-0.5 rounded-md border border-slate-200">
+                    {(
+                      [
+                        { id: 'road-front', label: 'Road ahead' },
+                        { id: 'roads-all', label: '4-Side roads' },
+                        { id: 'urban-neighbors', label: 'Neighbors' },
+                        { id: 'white-studio', label: 'White space' },
+                      ] as { id: EnvironmentPreset; label: string }[]
+                    ).map((env) => (
+                      <button
+                        key={env.id}
+                        type="button"
+                        onClick={() => onChangeEnvironmentPreset(env.id)}
+                        className={`py-1 text-[11px] font-medium rounded transition-colors ${
+                          environmentPreset === env.id
+                            ? 'bg-white text-blue-700 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {env.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
 
                 <div className="space-y-1.5">
                   <span className="block text-[11px] font-medium text-slate-500">Lighting</span>
@@ -1002,7 +1068,7 @@ export const BottomWorkspaceBar: React.FC<BottomWorkspaceBarProps> = ({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-1.5 pt-1">
+                <div className="grid grid-cols-3 gap-1.5 pt-1">
                   <button
                     type="button"
                     onClick={onToggleXray}
@@ -1013,7 +1079,7 @@ export const BottomWorkspaceBar: React.FC<BottomWorkspaceBarProps> = ({
                     }`}
                   >
                     <Scan className="w-3.5 h-3.5" />
-                    RCC X-Ray
+                    X-Ray
                   </button>
                   <button
                     type="button"
@@ -1024,7 +1090,7 @@ export const BottomWorkspaceBar: React.FC<BottomWorkspaceBarProps> = ({
                         : 'bg-slate-50 text-slate-700 border-slate-200'
                     }`}
                   >
-                    {showAllStories ? 'All floors' : 'Active floor'}
+                    {showAllStories ? 'All floors' : 'Up to floor'}
                   </button>
                   <button
                     type="button"
@@ -1036,17 +1102,6 @@ export const BottomWorkspaceBar: React.FC<BottomWorkspaceBarProps> = ({
                     }`}
                   >
                     Roof: {showCeilingRoof ? 'On' : 'Off'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onToggleSiteContext}
-                    className={`py-1.5 text-[11px] font-medium rounded-md border transition-colors ${
-                      showSiteContext
-                        ? 'bg-slate-900 text-white border-slate-900'
-                        : 'bg-slate-50 text-slate-700 border-slate-200'
-                    }`}
-                  >
-                    Site &amp; road
                   </button>
                 </div>
               </div>

@@ -52,6 +52,10 @@ import {
   solveAssetPlacement,
 } from '../engine/assetHarmony';
 import {
+  resolveOpeningOffsetOnWall,
+  resolvePillarColliderPose,
+} from '../engine/meshColliders';
+import {
   applyConnectedJointMove,
   buildOffsetWall,
   buildSpatialSnapIndex,
@@ -1203,6 +1207,7 @@ export const Canvas2D = forwardRef<Canvas2DHandle, Canvas2DProps>(function Canva
           {
             snapEnabled: snapEnabled && !e.altKey,
             gridStepM: project.gridSnap || 0.1524,
+            enforceColliders: !e.altKey,
           }
         );
         onPlaceAssetAt(placingAssetId, res.x, res.z, res.rotation, placingAssetFlipX);
@@ -1317,15 +1322,22 @@ export const Canvas2D = forwardRef<Canvas2DHandle, Canvas2DProps>(function Canva
       return;
     }
 
-    // Pillar placement
+    // Pillar placement (collider-checked so columns never stack on each other; Alt bypasses)
     if (tool === 'pillar') {
+      const colW = inch(12);
+      const colD = inch(12);
+      const resolved = resolvePillarColliderPose(
+        { x: pt.x, z: pt.z, width: colW, depth: colD, rotation: 0 },
+        activeStory,
+        { bypass: e.altKey }
+      );
       onAddPillar({
         id: makeId('col'),
         label: `C${activeStory.pillars.length + 1}`,
-        x: pt.x,
-        z: pt.z,
-        width: inch(12),
-        depth: inch(12),
+        x: resolved.x,
+        z: resolved.z,
+        width: colW,
+        depth: colD,
         shape: 'square',
         grade: 'rcc-3500',
         rotation: 0,
@@ -1333,7 +1345,7 @@ export const Canvas2D = forwardRef<Canvas2DHandle, Canvas2DProps>(function Canva
       return;
     }
 
-    // Door / Window placement on hovered wall
+    // Door / Window placement on hovered wall (collider-checked against columns & sibling openings)
     if (tool === 'door' || tool === 'window') {
       const wallHit = findNearestWallHit(rawWorld, 0.55);
       if (wallHit) {
@@ -1341,14 +1353,22 @@ export const Canvas2D = forwardRef<Canvas2DHandle, Canvas2DProps>(function Canva
         const wLen = getWallArcLength(w);
         const opW = tool === 'door' ? ft(3) : ft(5);
         const clampedW = Math.min(opW, Math.max(0.5, wLen - 0.16));
-        const offset = Math.max(
-          0.08,
-          Math.min(Math.max(0.08, wLen - clampedW - 0.08), wallHit.alongDist - clampedW * 0.5)
+        const desiredOffset = wallHit.alongDist - clampedW * 0.5;
+        const resolvedOp = resolveOpeningOffsetOnWall(
+          w,
+          desiredOffset,
+          clampedW,
+          activeStory.pillars,
+          { bypass: e.altKey }
         );
+        if (resolvedOp.blocked && !e.altKey) {
+          showTempNotice('No clear wall span between columns/openings (hold Alt to force).');
+          return;
+        }
         onAddOpening(w.id, {
           id: makeId('op'),
           kind: tool === 'door' ? 'door-single' : 'window-casement',
-          offset: Number(offset.toFixed(3)),
+          offset: resolvedOp.offset,
           width: Number(clampedW.toFixed(3)),
           height: tool === 'door' ? ft(7) : ft(4, 6),
           sillHeight: tool === 'door' ? 0 : ft(2, 6),
@@ -1856,7 +1876,19 @@ export const Canvas2D = forwardRef<Canvas2DHandle, Canvas2DProps>(function Canva
         const snappedBulge = Math.abs(bulge) < 0.08 ? 0 : Number(bulge.toFixed(3));
         onUpdateWall(drag.id, { curveOffset: snappedBulge }, false);
       } else if (drag.kind === 'pillar' && drag.origPillar) {
-        onUpdatePillar(drag.id, { x: snap.x, z: snap.z }, false);
+        const resolved = resolvePillarColliderPose(
+          {
+            id: drag.origPillar.id,
+            x: snap.x,
+            z: snap.z,
+            width: drag.origPillar.width,
+            depth: drag.origPillar.depth,
+            rotation: drag.origPillar.rotation,
+          },
+          activeStory,
+          { excludePillarId: drag.id, bypass: e.altKey }
+        );
+        onUpdatePillar(drag.id, { x: resolved.x, z: resolved.z }, false);
       } else if (drag.kind === 'beam-p1') {
         onUpdateBeam(drag.id, { x1: snap.x, z1: snap.z }, false);
       } else if (drag.kind === 'beam-p2') {
@@ -1895,6 +1927,7 @@ export const Canvas2D = forwardRef<Canvas2DHandle, Canvas2DProps>(function Canva
             snapEnabled: snapEnabled && !e.altKey,
             gridStepM: project.gridSnap || 0.1524,
             excludeAssetId: a.id,
+            enforceColliders: !e.altKey,
           }
         );
         assetHarmonyRef.current = harmony;
@@ -1943,13 +1976,15 @@ export const Canvas2D = forwardRef<Canvas2DHandle, Canvas2DProps>(function Canva
         onUpdateAsset(drag.id, { rotation: rot }, false);
       } else if (drag.kind === 'opening' && drag.origWall && drag.origOpening && drag.parentId) {
         const hit = pointToWallDist(rawWorld.x, rawWorld.z, drag.origWall);
-        const wLen = getWallArcLength(drag.origWall);
         const halfW = drag.origOpening.width * 0.5;
-        const nextOff = Math.max(
-          0.06,
-          Math.min(Math.max(0.06, wLen - drag.origOpening.width - 0.06), hit.alongDist - halfW)
+        const resolvedOp = resolveOpeningOffsetOnWall(
+          drag.origWall,
+          hit.alongDist - halfW,
+          drag.origOpening.width,
+          activeStory.pillars,
+          { excludeOpeningId: drag.id, bypass: e.altKey }
         );
-        onUpdateOpening(drag.parentId, drag.id, { offset: Number(nextOff.toFixed(3)) }, false);
+        onUpdateOpening(drag.parentId, drag.id, { offset: resolvedOp.offset }, false);
       } else if (drag.kind === 'slab' && drag.origSlab) {
         const dx = quant(rawWorld.x - drag.startWorld.x);
         const dz = quant(rawWorld.z - drag.startWorld.z);
@@ -2066,6 +2101,7 @@ export const Canvas2D = forwardRef<Canvas2DHandle, Canvas2DProps>(function Canva
           {
             snapEnabled: snapEnabled && !e.altKey,
             gridStepM: project.gridSnap || 0.1524,
+            enforceColliders: !e.altKey,
           }
         );
         assetHarmonyRef.current = harmony;
@@ -2075,6 +2111,8 @@ export const Canvas2D = forwardRef<Canvas2DHandle, Canvas2DProps>(function Canva
         if (coordReadoutRef.current) {
           const tag = harmony.conflicts.hasConflict
             ? ` · ${harmony.conflicts.primaryMessage}`
+            : harmony.colliderMessage
+            ? ` · ${harmony.colliderMessage}`
             : harmony.snapLabel
             ? ` · ${harmony.snapLabel}`
             : '';
@@ -2321,6 +2359,7 @@ export const Canvas2D = forwardRef<Canvas2DHandle, Canvas2DProps>(function Canva
         {
           snapEnabled: snapEnabled && !e.altKey,
           gridStepM: project.gridSnap || 0.1524,
+          enforceColliders: !e.altKey,
         }
       );
       activeAssetFootprintRef.current = null;
@@ -2360,6 +2399,7 @@ export const Canvas2D = forwardRef<Canvas2DHandle, Canvas2DProps>(function Canva
         {
           snapEnabled: snapEnabled && !e.altKey,
           gridStepM: project.gridSnap || 0.1524,
+          enforceColliders: !e.altKey,
         }
       );
       onAddAsset({

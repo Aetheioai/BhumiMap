@@ -59,10 +59,15 @@ function addBox(
   mat: THREE.Material,
   castShadow = true
 ): THREE.Mesh {
+  const sw = Math.max(0.008, w);
+  const sh = Math.max(0.008, h);
+  const sd = Math.max(0.008, d);
   const m = new THREE.Mesh(SHARED_UNIT_BOX, mat);
-  m.scale.set(Math.max(0.008, w), Math.max(0.008, h), Math.max(0.008, d));
+  m.scale.set(sw, sh, sd);
   m.position.set(x, y, z);
-  m.castShadow = castShadow;
+  // Skip shadow casting on sub-9cm decorative hardware/trim to save shadow-pass GPU cost
+  const isTinyDetail = Math.max(sw, sd) < 0.09 || sw * sh * sd < 0.0035;
+  m.castShadow = castShadow && !isTinyDetail;
   m.receiveShadow = true;
   parent.add(m);
   return m;
@@ -92,7 +97,7 @@ function addCyl(
     m = new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, hh, segs), mat);
   }
   m.position.set(x, y, z);
-  m.castShadow = true;
+  m.castShadow = Math.max(rt, rb) >= 0.045 && hh >= 0.08;
   m.receiveShadow = true;
   parent.add(m);
   return m;
@@ -120,7 +125,7 @@ function addSegmentBar(
   _segMid.addVectors(p1, p2).multiplyScalar(0.5);
   mesh.position.copy(_segMid);
   mesh.lookAt(p2);
-  mesh.castShadow = true;
+  mesh.castShadow = Math.max(width, height) >= 0.05;
   mesh.receiveShadow = true;
   parent.add(mesh);
   return mesh;

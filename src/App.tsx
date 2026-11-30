@@ -10,7 +10,9 @@ import {
   DEFAULT_BLUEPRINT_SETTINGS,
   DEFAULT_BNBC_CONFIG,
   DEFAULT_LAYER_VISIBILITY,
+  EnvironmentPreset,
   ExperienceMode,
+  FloorInspectMode,
   LightingPreset,
   PhysicsIssue,
   Pillar,
@@ -52,6 +54,11 @@ import {
   findUpperSlabNeedingCutout,
   solveAssetPlacement,
 } from './engine/assetHarmony';
+import {
+  resolveAssetColliderPose,
+  resolveOpeningOffsetOnWall,
+  resolvePillarColliderPose,
+} from './engine/meshColliders';
 import {
   exportBlueprintPngWithDisclaimer,
   loadAutosave,
@@ -136,7 +143,8 @@ export default function App() {
   const [showAllStories, setShowAllStories] = useState(true);
   const [showCeilingRoof, setShowCeilingRoof] = useState(true);
   const [lightingPreset, setLightingPreset] = useState<LightingPreset>('daylight');
-  const [showSiteContext, setShowSiteContext] = useState(true);
+  const [environmentPreset, setEnvironmentPreset] = useState<EnvironmentPreset>('road-front');
+  const [floorInspectMode, setFloorInspectMode] = useState<FloorInspectMode>('stack');
   const [cutawayRatio, setCutawayRatio] = useState(1.0);
   const [explodeGap, setExplodeGap] = useState(0);
   const [takeoffOpen, setTakeoffOpen] = useState(false);
@@ -160,6 +168,13 @@ export default function App() {
     const t = window.setTimeout(() => saveAutosave(project), 250);
     return () => clearTimeout(t);
   }, [project]);
+
+  useEffect(() => {
+    if (project.stories.length <= 1) {
+      if (floorInspectMode === 'slide') setFloorInspectMode('stack');
+      if (explodeGap > 0) setExplodeGap(0);
+    }
+  }, [project.stories.length, floorInspectMode, explodeGap]);
 
   const physics = useMemo(() => analyzeBuildingPhysics(project), [project]);
 
@@ -641,9 +656,12 @@ export default function App() {
     (wallId: string, opening: WallOpening) => {
       updateStoryItems(activeStory.index, (s) => ({
         ...s,
-        walls: s.walls.map((w) =>
-          w.id === wallId ? { ...w, openings: [...w.openings, opening] } : w
-        ),
+        walls: s.walls.map((w) => {
+          if (w.id !== wallId) return w;
+          const resolved = resolveOpeningOffsetOnWall(w, opening.offset, opening.width, s.pillars);
+          const safeOp = resolved.blocked ? opening : { ...opening, offset: resolved.offset };
+          return { ...w, openings: [...w.openings, safeOp] };
+        }),
       }));
       setSelection({
         type: 'opening',
@@ -718,15 +736,17 @@ export default function App() {
 
   const handleAddPillar = useCallback(
     (pillar: Pillar) => {
+      const resolved = resolvePillarColliderPose(pillar, activeStory);
+      const safePillar: Pillar = { ...pillar, x: resolved.x, z: resolved.z };
       if (projectRef.current.strictPhysicsLock) {
-        const check = validatePillarPlacement(activeStory, pillar.x, pillar.z, true);
+        const check = validatePillarPlacement(activeStory, safePillar.x, safePillar.z, true);
         if (!check.allowed) {
           setLockAlert({ reason: check.reason || 'Invalid pillar placement.', fixHint: check.fixHint });
           return;
         }
       }
-      updateStoryItems(activeStory.index, (s) => ({ ...s, pillars: [...s.pillars, pillar] }));
-      setSelection({ type: 'pillar', id: pillar.id, storyIndex: activeStory.index });
+      updateStoryItems(activeStory.index, (s) => ({ ...s, pillars: [...s.pillars, safePillar] }));
+      setSelection({ type: 'pillar', id: safePillar.id, storyIndex: activeStory.index });
     },
     [activeStory, updateStoryItems]
   );
@@ -1171,11 +1191,24 @@ export default function App() {
     if (selection.type === 'asset') {
       const a = story.assets.find((item) => item.id === selection.id);
       if (!a) return;
+      const resolved = resolveAssetColliderPose(
+        {
+          assetId: a.assetId,
+          x: a.x + Math.max(offset, a.width * 0.55),
+          z: a.z + offset * 0.5,
+          width: a.width,
+          depth: a.depth,
+          height: a.height,
+          rotation: a.rotation,
+          elevationY: a.elevationY,
+        },
+        story
+      );
       const clone: PlacedAsset = {
         ...a,
         id: makeId('ast'),
-        x: Number((a.x + offset).toFixed(3)),
-        z: Number((a.z + offset).toFixed(3)),
+        x: Number(resolved.x.toFixed(3)),
+        z: Number(resolved.z.toFixed(3)),
         locked: false,
       };
       updateStoryItems(story.index, (s) => ({ ...s, assets: [...s.assets, clone] }));
@@ -1183,12 +1216,22 @@ export default function App() {
     } else if (selection.type === 'pillar') {
       const p = story.pillars.find((item) => item.id === selection.id);
       if (!p) return;
+      const resolved = resolvePillarColliderPose(
+        {
+          x: p.x + Math.max(offset * 2, p.width + 0.15),
+          z: p.z,
+          width: p.width,
+          depth: p.depth,
+          rotation: p.rotation,
+        },
+        story
+      );
       const clone: Pillar = {
         ...p,
         id: makeId('col'),
         label: `C${story.pillars.length + 1}`,
-        x: Number((p.x + offset * 2).toFixed(3)),
-        z: p.z,
+        x: Number(resolved.x.toFixed(3)),
+        z: Number(resolved.z.toFixed(3)),
         locked: false,
       };
       updateStoryItems(story.index, (s) => ({ ...s, pillars: [...s.pillars, clone] }));
@@ -1821,7 +1864,8 @@ export default function App() {
                 physics={physics}
                 viewMode={viewMode === '2.5d' ? '2.5d' : '3d'}
                 lightingPreset={lightingPreset}
-                showSiteContext={showSiteContext}
+                environmentPreset={environmentPreset}
+                floorInspectMode={floorInspectMode}
                 activeStoryIndex={activeStory.index}
                 showAllStories={showAllStories}
                 showCeilingRoof={showCeilingRoof}
@@ -1835,6 +1879,15 @@ export default function App() {
                 selection={selection}
                 compact={show2D}
                 onSelect={handleSelect}
+                onSelectStory={(idx) => {
+                  setActiveStoryIndex(idx);
+                  setSelection(null);
+                  setMultiSelection([]);
+                }}
+                onChangeFloorInspectMode={setFloorInspectMode}
+                onChangeExplodeGap={setExplodeGap}
+                onChangeCutawayRatio={setCutawayRatio}
+                onChangeEnvironmentPreset={setEnvironmentPreset}
                 onToggleOpening={handleToggleOpening3D}
                 onMoveAsset={handleMoveAsset3D}
                 onMovePillar={handleMovePillar3D}
@@ -1920,7 +1973,8 @@ export default function App() {
         xrayStructural={xrayStructural}
         showSetbacks={showSetbacks}
         lightingPreset={lightingPreset}
-        showSiteContext={showSiteContext}
+        environmentPreset={environmentPreset}
+        floorInspectMode={floorInspectMode}
         cutawayRatio={cutawayRatio}
         explodeGap={explodeGap}
         inspectorOpen={inspectorOpen}
@@ -2010,7 +2064,8 @@ export default function App() {
         onToggleXray={() => setXrayStructural((v) => !v)}
         onToggleAllStories={() => setShowAllStories((v) => !v)}
         onToggleCeilingRoof={() => setShowCeilingRoof((v) => !v)}
-        onToggleSiteContext={() => setShowSiteContext((v) => !v)}
+        onChangeEnvironmentPreset={setEnvironmentPreset}
+        onChangeFloorInspectMode={setFloorInspectMode}
         onChangeLightingPreset={setLightingPreset}
         onChangeCutaway={setCutawayRatio}
         onChangeExplode={setExplodeGap}
